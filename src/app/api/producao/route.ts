@@ -1,5 +1,9 @@
-import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import {
+  authorizeWriteRequest,
+  hasValidSession,
+  isAuthConfigured,
+} from "@/lib/auth";
 import {
   formatDateBR,
   getHojeSaoPaulo,
@@ -19,68 +23,15 @@ import type { ModoLancamento, OrigemRegistro } from "@/types/producao";
 
 export const dynamic = "force-dynamic";
 
-function safeCompareTokens(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length) return false;
-  return timingSafeEqual(a, b);
-}
+const MAX_PARES_PER_DAY = 1_000_000;
+const MAX_OBSERVACAO_LENGTH = 280;
 
-function isSameOriginUiRequest(request: NextRequest): boolean {
-  if (request.headers.get("x-listagem-ui") !== "1") return false;
-  if (request.headers.get("x-api-client") === "muse") return false;
-
-  const host = request.headers.get("host");
-  if (!host) return false;
-
-  const origin = request.headers.get("origin");
-  if (origin) {
-    try {
-      return new URL(origin).host === host;
-    } catch {
-      return false;
-    }
-  }
-
-  const referer = request.headers.get("referer");
-  if (referer) {
-    try {
-      return new URL(referer).host === host;
-    } catch {
-      return false;
-    }
-  }
-
-  return false;
-}
-
-function authorizeWriteRequest(request: NextRequest): NextResponse | null {
-  const token = process.env.MUSE_API_TOKEN?.trim() || "";
-  if (!token) return null;
-
-  const authHeader = request.headers.get("authorization");
-  if (authHeader !== null) {
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (!match || !safeCompareTokens(match[1].trim(), token)) {
-      return NextResponse.json(
-        { error: "Token inválido. Verifique o header Authorization: Bearer <MUSE_API_TOKEN>." },
-        { status: 401 }
-      );
-    }
-    return null;
-  }
-
-  if (isSameOriginUiRequest(request)) {
-    return null;
-  }
-
-  return NextResponse.json(
-    {
-      error:
-        "Autenticação obrigatória para chamadas externas. Envie Authorization: Bearer <MUSE_API_TOKEN>.",
-    },
-    { status: 401 }
-  );
+function sanitizeObservacao(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+    .trim()
+    .slice(0, MAX_OBSERVACAO_LENGTH);
 }
 
 export async function GET(request: NextRequest) {
@@ -125,10 +76,15 @@ export async function GET(request: NextRequest) {
       hoje,
       anoRef,
       mesRef,
+      authRequired: isAuthConfigured(),
+      authenticated: hasValidSession(request),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Erro ao consultar produção.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[api/producao]", err);
+    return NextResponse.json(
+      { error: "Erro interno ao processar dados de produção." },
+      { status: 500 }
+    );
   }
 }
 
@@ -166,13 +122,13 @@ export async function POST(request: NextRequest) {
       rawQuantidade === null ||
       rawQuantidade === "" ||
       !Number.isFinite(paresNum) ||
+      !Number.isInteger(paresNum) ||
       paresNum < 0 ||
-      !Number.isInteger(paresNum)
+      paresNum > MAX_PARES_PER_DAY
     ) {
       return NextResponse.json(
         {
-          error:
-            "Campo 'pares' (ou 'quantidade') deve ser um número inteiro maior ou igual a zero.",
+          error: `Campo 'pares' (ou 'quantidade') deve ser um número inteiro entre 0 e ${MAX_PARES_PER_DAY.toLocaleString("pt-BR")}.`,
         },
         { status: 400 }
       );
@@ -187,8 +143,7 @@ export async function POST(request: NextRequest) {
       modo = origem === "muse" ? "somar" : "definir";
     }
 
-    const observacao =
-      typeof body.observacao === "string" ? body.observacao : undefined;
+    const observacao = sanitizeObservacao(body.observacao);
 
     const registro = await salvarRegistro({
       data: dataStr,
@@ -212,8 +167,11 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    const message = err instanceof Error ? err.message : "Erro ao salvar produção.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[api/producao]", err);
+    return NextResponse.json(
+      { error: "Erro interno ao processar dados de produção." },
+      { status: 500 }
+    );
   }
 }
 
@@ -242,7 +200,10 @@ export async function DELETE(request: NextRequest) {
 
     return NextResponse.json({ ok: true, data });
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Erro ao excluir registro.";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("[api/producao]", err);
+    return NextResponse.json(
+      { error: "Erro interno ao processar dados de produção." },
+      { status: 500 }
+    );
   }
 }

@@ -1,13 +1,33 @@
 "use client";
 
-import React, { Component, Suspense, useEffect, useMemo, useRef } from "react";
+import React, {
+  Component,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Canvas, useFrame } from "@react-three/fiber";
 import { Environment, Lightformer, OrbitControls, useGLTF } from "@react-three/drei";
 import * as THREE from "three";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
 
+const SOLA_MODEL_URL = "/models/sola.glb";
+
+const configureMeshopt = (loader: { setMeshoptDecoder?: (decoder: unknown) => void }) => {
+  if (typeof loader.setMeshoptDecoder === "function") {
+    loader.setMeshoptDecoder(MeshoptDecoder);
+  }
+};
+
+if (typeof window !== "undefined") {
+  useGLTF.preload(SOLA_MODEL_URL, false, false, configureMeshopt);
+}
+
 interface ErrorBoundaryProps {
   fallback: React.ReactNode;
+  onError?: () => void;
   children: React.ReactNode;
 }
 
@@ -23,6 +43,10 @@ class ModelErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryStat
 
   static getDerivedStateFromError(): ErrorBoundaryState {
     return { hasError: true };
+  }
+
+  componentDidCatch(): void {
+    this.props.onError?.();
   }
 
   render() {
@@ -42,7 +66,9 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
  * Esculpe a cavidade côncava real no miolo da face interna (-X) da sola,
  * convertendo os atributos para Float32 limpo para evitar corrupção em buffers quantizados/meshopt.
  */
-function carveInnerSoleCavity(origGeometry: THREE.BufferGeometry): THREE.BufferGeometry {
+function carveInnerSoleCavity(
+  origGeometry: THREE.BufferGeometry
+): THREE.BufferGeometry {
   const geom = origGeometry.clone();
   const origPosAttr = geom.getAttribute("position");
   const origNormAttr = geom.getAttribute("normal");
@@ -127,7 +153,7 @@ function carveInnerSoleCavity(origGeometry: THREE.BufferGeometry): THREE.BufferG
   }
 
   const MIN_SAFE_THICKNESS = 0.032; // espessura mínima acima do solado caramelo
-  const CARVE_RATIO = 0.6; // afunda ~60% da espessura local no miolo interno
+  const CARVE_RATIO = 0.56; // transição orgânica sem esticar UVs nas pontas
 
   // 2. Desloca suavemente o miolo da face interna (-X) em direção ao interior (+X)
   for (let i = 0; i < count; i++) {
@@ -140,7 +166,7 @@ function carveInnerSoleCavity(origGeometry: THREE.BufferGeometry): THREE.BufferG
     const z = floatPos[i * 3 + 2];
 
     const tY = Math.max(0, Math.min(1, (y - yMin) / ySpan));
-    if (tY <= 0.04 || tY >= 0.96) continue;
+    if (tY <= 0.08 || tY >= 0.92) continue;
 
     const fSlice = Math.max(0, Math.min(NUM_SLICES - 1, tY * (NUM_SLICES - 1)));
     const s0 = Math.floor(fSlice);
@@ -160,8 +186,8 @@ function carveInnerSoleCavity(origGeometry: THREE.BufferGeometry): THREE.BufferG
     const normalMask = smoothstep(-0.06, -0.42, nx);
 
     const bowl =
-      smoothstep(0.14, 0.42, dEdge) *
-      smoothstep(0.06, 0.22, dEnd) *
+      smoothstep(0.18, 0.48, dEdge) *
+      smoothstep(0.16, 0.38, dEnd) *
       normalMask;
 
     if (bowl <= 0.0001) continue;
@@ -203,11 +229,48 @@ function carveInnerSoleCavity(origGeometry: THREE.BufferGeometry): THREE.BufferG
   return geom;
 }
 
-function SolaGLB() {
-  const { scene } = useGLTF("/models/sola.glb", false, false, (loader) => {
-    loader.setMeshoptDecoder(MeshoptDecoder);
-  });
+function createFloorShadowTexture(): THREE.CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const size = 256;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const grad = ctx.createRadialGradient(
+    size / 2,
+    size / 2,
+    0,
+    size / 2,
+    size / 2,
+    size / 2
+  );
+  grad.addColorStop(0, "rgba(0, 0, 0, 0.45)");
+  grad.addColorStop(0.45, "rgba(0, 0, 0, 0.16)");
+  grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.needsUpdate = true;
+  return texture;
+}
+
+interface SolaGLBProps {
+  onReady: () => void;
+}
+
+function SolaGLB({ onReady }: SolaGLBProps) {
+  const { scene } = useGLTF(SOLA_MODEL_URL, false, false, configureMeshopt);
   const groupRef = useRef<THREE.Group>(null);
+  const shadowRef = useRef<THREE.Mesh>(null);
+  const appearProgressRef = useRef<number>(0);
+
+  useEffect(() => {
+    onReady();
+  }, [onReady]);
 
   const { normalizedScene, clonedGeometries } = useMemo(() => {
     const clone = scene.clone(true);
@@ -253,34 +316,99 @@ function SolaGLB() {
     return { normalizedScene: clone, clonedGeometries: geometriesToDispose };
   }, [scene]);
 
+  const shadowTexture = useMemo(() => createFloorShadowTexture(), []);
+
   useEffect(() => {
     return () => {
       for (const geo of clonedGeometries) {
         geo.dispose();
       }
+      shadowTexture?.dispose();
     };
-  }, [clonedGeometries]);
+  }, [clonedGeometries, shadowTexture]);
 
-  useFrame((state, delta) => {
-    if (!groupRef.current) return;
+  useFrame((state, rawDelta) => {
+    const delta = Math.min(rawDelta, 0.05);
     const t = state.clock.getElapsedTime();
-    groupRef.current.rotation.y += delta * 0.42;
-    groupRef.current.position.y = Math.sin(t * 1.15) * 0.03;
-    groupRef.current.rotation.x = 0.12 + Math.sin(t * 0.7) * 0.015;
-    groupRef.current.rotation.z = -0.07 + Math.cos(t * 0.55) * 0.015;
+    const bob = Math.sin(t * 1.15) * 0.03;
+
+    if (groupRef.current) {
+      if (appearProgressRef.current < 1) {
+        appearProgressRef.current = Math.min(
+          1,
+          appearProgressRef.current + delta / 0.45
+        );
+      }
+      const p = appearProgressRef.current;
+      const eased = 1 - Math.pow(1 - p, 3);
+      const introScale = 0.94 + 0.06 * eased;
+
+      groupRef.current.scale.setScalar(introScale);
+      groupRef.current.rotation.y += delta * 0.42;
+      groupRef.current.position.y = bob;
+      groupRef.current.rotation.x = 0.12 + Math.sin(t * 0.7) * 0.015;
+      groupRef.current.rotation.z = -0.07 + Math.cos(t * 0.55) * 0.015;
+    }
+
+    if (shadowRef.current) {
+      // Pulsa suavemente no ritmo inverso da flutuação vertical
+      const pulse = 1 - bob * 2.2;
+      shadowRef.current.scale.set(0.88 * pulse, 0.56 * pulse, 1);
+      const mat = shadowRef.current.material as THREE.MeshBasicMaterial;
+      mat.opacity = 0.1 * (1 - bob * 3.5);
+    }
   });
 
   return (
-    <group ref={groupRef}>
-      <primitive object={normalizedScene} />
-    </group>
+    <>
+      <group ref={groupRef} scale={0.94}>
+        <primitive object={normalizedScene} />
+      </group>
+
+      {shadowTexture && (
+        <mesh
+          ref={shadowRef}
+          position={[0, -0.86, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          scale={[0.88, 0.56, 1]}
+        >
+          <planeGeometry args={[1, 1]} />
+          <meshBasicMaterial
+            map={shadowTexture}
+            transparent
+            opacity={0.1}
+            depthWrite={false}
+          />
+        </mesh>
+      )}
+    </>
   );
 }
 
-export default function Sola3D() {
+interface Sola3DProps {
+  active?: boolean;
+}
+
+export default function Sola3D({ active = true }: Sola3DProps) {
+  const [modelReady, setModelReady] = useState(false);
+
   return (
     <div className="relative h-full w-full select-none bg-transparent">
+      {/* Indicador editorial discreto enquanto o modelo 3D carrega */}
+      <div
+        aria-hidden={modelReady}
+        className={`pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 transition-opacity duration-300 ${
+          modelReady ? "opacity-0" : "opacity-100"
+        }`}
+      >
+        <div className="h-7 w-7 animate-spin rounded-full border-[1.5px] border-black/15 border-t-black" />
+        <span className="font-mono text-[10px] font-medium tracking-[0.22em] text-neutral-600">
+          CARREGANDO 3D...
+        </span>
+      </div>
+
       <Canvas
+        frameloop={active ? "always" : "never"}
         dpr={[1, 2]}
         camera={{ position: [0, 0.15, 3.25], fov: 36 }}
         gl={{
@@ -343,9 +471,12 @@ export default function Sola3D() {
           />
         </Environment>
 
-        <ModelErrorBoundary fallback={null}>
+        <ModelErrorBoundary
+          fallback={null}
+          onError={() => setModelReady(true)}
+        >
           <Suspense fallback={null}>
-            <SolaGLB />
+            <SolaGLB onReady={() => setModelReady(true)} />
           </Suspense>
         </ModelErrorBoundary>
 

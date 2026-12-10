@@ -8,8 +8,11 @@ import ListagemPanel from "@/components/ListagemPanel";
 const Sola3D = dynamic(() => import("@/components/Sola3D"), {
   ssr: false,
   loading: () => (
-    <div className="flex h-full w-full items-center justify-center">
-      <div className="h-44 w-44 animate-pulse rounded-full border border-black/10 bg-black/5" />
+    <div className="flex h-full w-full flex-col items-center justify-center gap-3">
+      <div className="h-7 w-7 animate-spin rounded-full border-[1.5px] border-black/15 border-t-black" />
+      <span className="font-mono text-[10px] font-medium tracking-[0.22em] text-neutral-600">
+        CARREGANDO 3D...
+      </span>
     </div>
   ),
 });
@@ -30,9 +33,9 @@ export default function HomeClient() {
           aria-hidden={entered}
           className="grid-paper relative flex h-full w-1/2 flex-col items-center justify-center px-4 py-6 md:flex-row md:gap-6 md:px-12"
         >
-          {/* Centro-esquerda: Sola 3D */}
+          {/* Centro-esquerda: Sola 3D (pausa frameloop quando fora da capa) */}
           <div className="relative h-[58vh] w-full md:h-[88vh] md:w-[58%]">
-            <Sola3D />
+            <Sola3D active={!entered} />
           </div>
 
           {/* Centro-direita: botão ENTRAR transparente com contorno preto */}

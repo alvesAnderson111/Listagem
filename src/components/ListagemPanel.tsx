@@ -9,6 +9,8 @@ import {
   Copy,
   Database,
   Edit3,
+  Lock,
+  LockOpen,
   MessageSquare,
   Plus,
   RefreshCw,
@@ -81,14 +83,41 @@ export default function ListagemPanel({
   const [confirmDeleteDate, setConfirmDeleteDate] = useState<string | null>(null);
   const [deletingDate, setDeletingDate] = useState<string | null>(null);
 
-  // Modal Muse
+  // Modal Muse & Autenticação de edição
   const [showMuseModal, setShowMuseModal] = useState<boolean>(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mounted, setMounted] = useState<boolean>(false);
 
+  const [authRequired, setAuthRequired] = useState<boolean>(false);
+  const [authenticated, setAuthenticated] = useState<boolean>(true);
+  const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
+  const [authTokenInput, setAuthTokenInput] = useState<string>("");
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+  const [authErrorMsg, setAuthErrorMsg] = useState<string | null>(null);
+  const [authPromptNote, setAuthPromptNote] = useState<string | null>(null);
+  const authInputRef = useRef<HTMLInputElement>(null);
+
   useEffect(() => {
     setMounted(true);
   }, []);
+
+  useEffect(() => {
+    if (!showAuthModal) return;
+    const timer = setTimeout(() => authInputRef.current?.focus(), 60);
+    return () => clearTimeout(timer);
+  }, [showAuthModal]);
+
+  useEffect(() => {
+    if (!showAuthModal && !showMuseModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowAuthModal(false);
+        setShowMuseModal(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAuthModal, showMuseModal]);
 
   const paresInputRef = useRef<HTMLInputElement>(null);
   const formSectionRef = useRef<HTMLDivElement>(null);
@@ -108,6 +137,10 @@ export default function ListagemPanel({
       setRegistros(data.registros);
       setHoje(data.hoje);
       setStorageMode(data.storageMode);
+      setAuthRequired(Boolean(data.authRequired));
+      setAuthenticated(
+        data.authRequired ? Boolean(data.authenticated) : true
+      );
 
       if (!hasInitializedDate) {
         setDataBusca(data.hoje);
@@ -210,10 +243,78 @@ export default function ListagemPanel({
     [registrosFiltrados]
   );
 
+  const openUnlockModal = (note?: string) => {
+    setAuthErrorMsg(null);
+    setAuthPromptNote(
+      note ??
+        "Informe a chave de acesso para liberar lançamentos e edições neste navegador por 90 dias."
+    );
+    setShowAuthModal(true);
+  };
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authTokenInput.trim()) {
+      setAuthErrorMsg("Informe sua chave de acesso.");
+      return;
+    }
+
+    setAuthSubmitting(true);
+    setAuthErrorMsg(null);
+    try {
+      const res = await fetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ token: authTokenInput.trim() }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        authenticated?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || "Chave de acesso inválida.");
+      }
+
+      setAuthenticated(true);
+      setAuthTokenInput("");
+      setAuthPromptNote(null);
+      setShowAuthModal(false);
+      setFeedbackMsg("Edição liberada neste navegador por 90 dias.");
+    } catch (err) {
+      setAuthErrorMsg(
+        err instanceof Error ? err.message : "Falha ao desbloquear edição."
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLockSession = async () => {
+    try {
+      await fetch("/api/auth", {
+        method: "DELETE",
+        credentials: "same-origin",
+      });
+      setAuthenticated(false);
+      setFeedbackMsg("Edição bloqueada neste navegador.");
+    } catch {
+      setErrorMsg("Não foi possível bloquear a sessão.");
+    }
+  };
+
   const handlePrepararLancamentoNaData = (
     targetDate: string,
     registro?: RegistroProducao | null
   ) => {
+    if (authRequired && !authenticated) {
+      openUnlockModal(
+        "Desbloqueie a edição com sua chave de acesso (salva por 90 dias neste navegador) para editar ou lançar registros."
+      );
+      return;
+    }
+
     setFormData(targetDate);
     if (registro) {
       setFormPares(String(registro.pares));
@@ -235,16 +336,25 @@ export default function ListagemPanel({
 
   const handleSubmitManual = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    if (authRequired && !authenticated) {
+      openUnlockModal(
+        "Para salvar este lançamento, desbloqueie a edição com sua chave de acesso (salva por 90 dias neste navegador)."
+      );
+      return;
+    }
+
     const targetDate = formData || hoje;
     const paresNum = Number(formPares);
 
     if (
       !Number.isInteger(paresNum) ||
       paresNum < 0 ||
+      paresNum > 1_000_000 ||
       formPares.trim() === ""
     ) {
       setErrorMsg(
-        "Informe uma quantidade inteira válida de pares (0 ou maior)."
+        "Informe uma quantidade inteira válida de pares (entre 0 e 1.000.000)."
       );
       return;
     }
@@ -256,8 +366,8 @@ export default function ListagemPanel({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-listagem-ui": "1",
         },
+        credentials: "same-origin",
         body: JSON.stringify({
           data: targetDate,
           pares: paresNum,
@@ -269,7 +379,16 @@ export default function ListagemPanel({
       const json = (await res.json()) as {
         registro?: RegistroProducao;
         error?: string;
+        code?: string;
       };
+
+      if (res.status === 401) {
+        setAuthenticated(false);
+        openUnlockModal(
+          "Sua sessão expirou ou ainda não foi liberada. Insira sua chave de acesso 1 vez (salva por 90 dias)."
+        );
+        return;
+      }
 
       if (!res.ok) {
         throw new Error(json.error || "Erro ao salvar lançamento.");
@@ -295,7 +414,24 @@ export default function ListagemPanel({
     }
   };
 
+  const handleRequestDelete = (targetDate: string) => {
+    if (authRequired && !authenticated) {
+      openUnlockModal(
+        "Desbloqueie a edição com sua chave de acesso (salva por 90 dias neste navegador) para excluir registros."
+      );
+      return;
+    }
+    setConfirmDeleteDate(targetDate);
+  };
+
   const handleDelete = async (targetDate: string) => {
+    if (authRequired && !authenticated) {
+      openUnlockModal(
+        "Desbloqueie a edição com sua chave de acesso (salva por 90 dias neste navegador) para excluir registros."
+      );
+      return;
+    }
+
     setDeletingDate(targetDate);
     setErrorMsg(null);
     try {
@@ -303,12 +439,20 @@ export default function ListagemPanel({
         `/api/producao?data=${encodeURIComponent(targetDate)}`,
         {
           method: "DELETE",
-          headers: {
-            "x-listagem-ui": "1",
-          },
+          credentials: "same-origin",
         }
       );
       const json = (await res.json()) as { error?: string };
+
+      if (res.status === 401) {
+        setAuthenticated(false);
+        setConfirmDeleteDate(null);
+        openUnlockModal(
+          "Sua sessão expirou ou ainda não foi liberada. Insira sua chave de acesso 1 vez (salva por 90 dias)."
+        );
+        return;
+      }
+
       if (!res.ok) {
         throw new Error(json.error || "Não foi possível excluir o registro.");
       }
@@ -355,7 +499,7 @@ export default function ListagemPanel({
   );
   const museCurlExample = `curl -X POST "${museEndpoint}" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <MUSE_API_TOKEN>" \\
+  -H "Authorization: Bearer <SEU_MUSE_API_TOKEN>" \\
   -d '{"data":"${hoje}","pares":120,"origem":"muse"}'`;
 
   return (
@@ -393,6 +537,28 @@ export default function ListagemPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {authRequired &&
+              (authenticated ? (
+                <button
+                  type="button"
+                  onClick={handleLockSession}
+                  title="Clique para bloquear a edição neste navegador"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-black bg-transparent px-3.5 py-2 text-xs font-semibold text-black transition-colors hover:bg-black hover:text-white"
+                >
+                  <LockOpen className="h-3.5 w-3.5" />
+                  Edição liberada · Bloquear
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => openUnlockModal()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-black bg-black px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-neutral-800"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  Desbloquear edição
+                </button>
+              ))}
+
             <button
               type="button"
               onClick={fetchProducao}
@@ -761,7 +927,7 @@ export default function ListagemPanel({
                 <input
                   id="form-obs"
                   type="text"
-                  maxLength={180}
+                  maxLength={280}
                   placeholder="Ex.: Sola TR preta lote tarde"
                   value={formObs}
                   onChange={(e) => setFormObs(e.target.value)}
@@ -962,7 +1128,7 @@ export default function ListagemPanel({
                                 <button
                                   type="button"
                                   title="Excluir registro"
-                                  onClick={() => setConfirmDeleteDate(item.data)}
+                                  onClick={() => handleRequestDelete(item.data)}
                                   className="rounded-lg p-1.5 text-neutral-700 transition hover:bg-red-600 hover:text-white"
                                 >
                                   <Trash2 className="h-4 w-4" />
@@ -1051,7 +1217,7 @@ export default function ListagemPanel({
                       onClick={() =>
                         copyToClipboard(
                           "header",
-                          "Authorization: Bearer <MUSE_API_TOKEN>"
+                          "Authorization: Bearer <SEU_MUSE_API_TOKEN>"
                         )
                       }
                       className="inline-flex items-center gap-1 rounded-lg border border-black bg-transparent px-2.5 py-1 text-xs font-semibold text-black transition hover:bg-black hover:text-white"
@@ -1068,7 +1234,7 @@ export default function ListagemPanel({
                     </button>
                   </div>
                   <code className="mt-2 block font-mono text-xs text-black">
-                    Authorization: Bearer &lt;MUSE_API_TOKEN&gt;
+                    Authorization: Bearer &lt;SEU_MUSE_API_TOKEN&gt;
                   </code>
                   <p className="mt-1.5 text-xs text-neutral-600">
                     Defina{" "}
@@ -1170,6 +1336,89 @@ export default function ListagemPanel({
                   Entendi
                 </button>
               </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Modal: Desbloquear edição via Portal */}
+      {mounted &&
+        showAuthModal &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auth-modal-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          >
+            <div className="w-full max-w-md rounded-2xl border-[1.5px] border-black bg-white p-6 shadow-2xl">
+              <div className="flex items-start justify-between gap-4 border-b border-black/15 pb-4">
+                <div>
+                  <h3
+                    id="auth-modal-title"
+                    className="flex items-center gap-2 text-lg font-bold text-black"
+                  >
+                    <Lock className="h-4 w-4" />
+                    Desbloquear edição
+                  </h3>
+                  <p className="mt-1 text-xs text-neutral-600">
+                    {authPromptNote ||
+                      "Informe sua chave de acesso para liberar lançamentos e edições."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAuthModal(false)}
+                  className="rounded-lg border border-transparent p-1.5 text-neutral-600 transition hover:border-black hover:text-black"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleUnlockSubmit} className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="auth-token-input"
+                    className="mb-1.5 block text-xs font-semibold text-neutral-800"
+                  >
+                    Chave de acesso
+                  </label>
+                  <input
+                    ref={authInputRef}
+                    id="auth-token-input"
+                    type="password"
+                    autoComplete="current-password"
+                    required
+                    placeholder="Digite sua chave secreta"
+                    value={authTokenInput}
+                    onChange={(e) => setAuthTokenInput(e.target.value)}
+                    className="w-full rounded-xl border border-black bg-white px-3 py-2.5 font-mono text-sm text-black placeholder:font-sans placeholder:text-neutral-400 outline-none transition focus:ring-2 focus:ring-black/15"
+                  />
+                </div>
+
+                {authErrorMsg && (
+                  <div className="rounded-xl border border-red-700 bg-red-50 px-3 py-2 text-xs font-medium text-red-900">
+                    {authErrorMsg}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthModal(false)}
+                    className="rounded-xl border border-black bg-transparent px-4 py-2 text-xs font-semibold text-black transition hover:bg-neutral-100"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={authSubmitting}
+                    className="rounded-xl bg-black px-5 py-2 text-xs font-bold text-white transition hover:bg-neutral-800 disabled:opacity-60"
+                  >
+                    {authSubmitting ? "Verificando..." : "Desbloquear"}
+                  </button>
+                </div>
+              </form>
             </div>
           </div>,
           document.body

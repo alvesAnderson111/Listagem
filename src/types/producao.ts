@@ -30,4 +30,6 @@ export interface ApiProducaoGetResponse {
   hoje: string;
   anoRef: string;
   mesRef: string;
+  authRequired: boolean;
+  authenticated: boolean;
 }
