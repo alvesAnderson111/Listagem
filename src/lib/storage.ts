@@ -82,13 +82,20 @@ async function supabaseFetch<T>(
     throw new Error("Configuração do Supabase ausente.");
   }
 
+  const authHeaders: Record<string, string> = {
+    apikey: cfg.serviceKey,
+    "Content-Type": "application/json",
+  };
+  // Chaves legadas (JWT) usam Authorization: Bearer; novas chaves sb_secret_* usam apenas apikey
+  if (!cfg.serviceKey.startsWith("sb_")) {
+    authHeaders.Authorization = `Bearer ${cfg.serviceKey}`;
+  }
+
   const res = await fetch(`${cfg.url}/rest/v1/${endpoint}`, {
     ...init,
     cache: "no-store",
     headers: {
-      apikey: cfg.serviceKey,
-      Authorization: `Bearer ${cfg.serviceKey}`,
-      "Content-Type": "application/json",
+      ...authHeaders,
       ...(init.headers ?? {}),
     },
   });
